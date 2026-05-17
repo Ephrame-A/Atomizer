@@ -1,52 +1,52 @@
-# Nazrin Lean 4 Proof Atomization Framework
+# Nazrin Lean 4 Proof Atomizer (ATP Helper)
 
-An advanced framework designed to convert complex Lean 4 proof terms into granular, kernel-verified, interactive tactic traces suitable for Graph Neural Network (GNN) and language model training.
+This is a handy helper tool for Automated Theorem Proving (ATP). It takes complex Lean 4 proof terms and chops them down into neat, step-by-step interactive tactic traces. These traces are perfect for training Graph Neural Networks (GNNs) or language models!
 
-By navigating the abstract syntax trees (AST) of preprocessed proof expressions and interacting with the **Pantograph** Lean 4 server, this system reconstructs complete, step-by-step tactile proofs while validating every single transition directly against the Lean kernel.
+It works by walking through the abstract syntax tree (AST) of preprocessed proof expressions and talking to the **Pantograph** Lean 4 server. This allows us to rebuild a complete, step-by-step proof while letting the Lean kernel double-check every single transition as we go.
 
 ---
 
-## 🛠️ Implementation Details
+## 🛠️ How It Works Under the Hood
 
-The core of the atomization pipeline is a robust, Python-based traversal engine that maps raw Lean proof terms back into interactive tactics.
+The whole thing runs on a neat Python traversal engine that maps raw Lean proof terms back to active, interactive tactics. Here are the core details:
 
 ### 1. Proof Traversal (The Transposing Loop)
-The `core.py` module implements a Depth-First Search (DFS) over the AST of the preprocessed proof expression. As it visits nodes (e.g., `lam`, `app`), it consults `rules.py` to translate these structural constructs into human-readable, interactive tactics (`intro`, `apply`, `exact`, `rfl`, `simp`, etc.). 
+Inside `core.py`, the code runs a Depth-First Search (DFS) over the preprocessed proof AST. As it visits nodes (like `lam` or `app`), it asks `rules.py` how to translate these structural pieces into tactics you would actually type (like `intro`, `apply`, `exact`, `rfl`, `simp`, etc.).
 
 ### 2. Live Prover State Synchronization
-A critical challenge in proof reconstruction is managing multi-goal states (e.g., after an `induction` or `cases` tactic). Instead of relying on static goal snapshots, the atomizer maintains a dynamic `current_state` that continuously synchronizes with the live Pantograph REPL. The system ensures that the `active_goal` being processed in the AST exactly matches the top-most goal in Lean's internal state.
+Proving can get messy when you have multiple active subgoals (like after using `induction`). To keep things straight, the atomizer tracks a live `current_state` that continuously talks to the Pantograph REPL. This guarantees the goal we're trying to solve in Python always matches Lean's active goal.
 
 ### 3. LIFO Goal Stack Ordering
-When a tactic generates multiple subgoals (such as the base case and inductive step of `Nat.recAux`), Lean expects them to be solved sequentially. To mirror this, when the atomizer decomposes a multi-branch node, it injects the resulting sub-expressions into its pending work queue (`deque`) in **reverse (LIFO) order**. This guarantees that the leftmost branch (e.g., the zero case) is popped and solved first, keeping the Python traversal perfectly aligned with Lean's interactive prover state.
+When a tactic creates multiple subgoals (like the zero and successor cases for `Nat.recAux`), Lean expects us to solve them in order. The atomizer handles this by putting new sub-goals into its pending queue in **reverse (LIFO) order**. This ensures the leftmost branch gets popped and solved first, keeping everything perfectly synchronized with Lean.
 
-### 4. Advanced Binders & Contradictions
-* **Negation Handling:** The binder logic explicitly detects negation operators (`Not`, `¬`, `≠`, `~`) when processing lambda (`lam`) nodes. This ensures that hypotheses expressing negations are cleanly introduced into the context via `intro h` rather than being skipped or misclassified.
-* **Contradiction Solver:** When the AST traversal encounters empty-type eliminators like `False.elim`, `False.rec`, or `absurd`, the system emits a single `contradiction` tactic, instantly closing the absurd branch.
+### 4. Binders & Contradictions
+* **Negation Binders:** The binder logic checks for negation operators (`Not`, `¬`, `≠`, `~`) when dealing with `lam` (lambda) nodes. This makes sure that negation hypotheses are introduced cleanly via `intro h`.
+* **Contradiction Solver:** When the traversal hits empty-type eliminators like `False.elim` or `absurd`, it just emits a single, simple `contradiction` tactic to close the branch immediately.
 
-### 5. AST Blocklist & Trace Purity
-To guarantee that the generated dataset is pristine and free of corrupt or partial traces, the framework employs a recursive upfront scanner (`ast_contains_skip_head`). Before atomization begins, the AST is checked for complex, unimplemented structural constructors (such as `And.casesOn`, `Or.casesOn`, `Iff.mpr`). If these are detected, the theorem is cleanly marked as `"skipped": true`.
+### 5. AST Blocklist & Skipping
+To make sure our training dataset stays clean, we run a quick scan (`ast_contains_skip_head`) over the AST before atomizing. If a theorem uses complex constructs we haven't implemented yet (like `And.casesOn` or `Iff.mpr`), we cleanly skip it (`"skipped": true`) instead of outputting a broken, partial trace.
 
-### 6. Simplifier Normalization
-The preprocessing phase handles simplifier internal proofs (`of_eq_true`, `Eq.trans`, etc.), allowing the atomizer to gracefully emit high-level `simp` steps instead of decomposing low-level equivalence scaffolding.
+### 6. Simp Auxiliaries Normalization
+We pre-process proof terms to clean up internal simplifier proofs (`of_eq_true`, `Eq.trans`, etc.). This lets the atomizer emit high-level `simp` steps instead of getting bogged down in low-level equivalence details.
 
 ---
 
-## ⚙️ Setup & Installation
+## ⚙️ Quick Setup
 
 ### 1. Prerequisites
-Ensure you have the following installed on your system:
-* **Lean 4** (installed via `elan`)
-* **Python 3.10+** (with `asyncio` support)
+You'll need:
+* **Lean 4** (via `elan`)
+* **Python 3.10+** (with `asyncio`)
 * **Lake** (Lean's package manager)
 
-### 2. Dependency Setup
-Build the PyPantograph REPL server executable and your target Lean project (e.g., Mathlib4):
+### 2. Building Dependencies
+Build the Pantograph REPL server executable and your target Lean library:
 ```bash
 # Build Pantograph REPL
 cd PyPantograph
 lake build
 
-# Navigate back and verify your target Lean library setup (e.g., mathlib4)
+# Go back and build your target Lean project (e.g. mathlib4)
 cd ../mathlib4
 lake build
 ```
@@ -55,10 +55,9 @@ lake build
 
 ## 🏃 How to Run the Pipeline
 
-Execute the full automated end-to-end extraction, preprocessing, and atomization pipeline. 
+You can run the end-to-end extraction, preprocessing, and atomization pipeline on **any** valid Lean module in your project environment!
 
-The framework is module-agnostic. You can run it on *any* valid Lean module present in your specified environment, not just test files.
-
+Run this command from inside the `atomization` directory:
 ```bash
 python pipeline.py \
   --mathlib-path ../mathlib4 \
@@ -66,27 +65,20 @@ python pipeline.py \
   --output-dir output
 ```
 
-*Note: Run this command from within the `atomization` directory. Ensure the `--mathlib-path` points to a valid Lean project with a `lakefile.lean`, and `--module-prefix` is the Lean module you wish to atomize (e.g., `Init.Data.Nat.Basic`, `test_auxiliary.lean`, etc.).*
-
-### Command Line Options:
-* `--mathlib-path`: Path to the Lean project directory (e.g., `mathlib4`) containing `lakefile.lean`.
-* `--module-prefix`: Name of the `.lean` module to elaborate and process.
-* `--output-dir`: Output directory to write raw, preprocessed, and atomized dataset JSONL files.
+### Options:
+* `--mathlib-path`: Path to the Lean project directory containing your `lakefile.lean`.
+* `--module-prefix`: Name of the `.lean` module you want to process (e.g. `Init.Data.Nat.Basic`, `test_auxiliary.lean`, etc.).
+* `--output-dir`: Where to save the output JSONL files.
 
 ---
 
-## 📊 Output Dataset Formats
+## 📊 Outputs
 
-All generated outputs are recorded as line-delimited JSON (`JSONL`):
+The pipeline produces line-delimited JSON (`JSONL`) files in your output directory:
 
-### 1. Raw Theorems (`raw_theorems.jsonl`)
-Contains raw constants, type signatures, and extracted dependency names.
-
-### 2. Preprocessed Theorems (`preprocessed_theorems.jsonl`)
-Stores preprocessed expression values alongside their parsed abstract syntax tree (AST) structures.
-
-### 3. Atomized Traces (`atomized_traces.jsonl`)
-Stores the finalized step-by-step proving trace. Example:
+* **`raw_theorems.jsonl`**: The raw constants, type signatures, and dependencies.
+* **`preprocessed_theorems.jsonl`**: Preprocessed expressions and their parsed AST structures.
+* **`atomized_traces.jsonl`**: The final step-by-step proving traces. Here's a quick example:
 ```json
 {
   "name": "my_succ_ne_zero",
@@ -103,20 +95,19 @@ Stores the finalized step-by-step proving trace. Example:
 
 ---
 
-## 📂 Project Structure
+## 📂 File Explanations
 
-```
-atomization/
-├── core.py           # Core transposing proof loop and live state manager
-├── rules.py          # Constructor-to-tactic mapping and binder resolvers
-├── preprocessing.py  # Metaprogramming and equation preprocessors
-├── data_extraction.py# Theorem catalog extractor
-├── batch.py          # Pipeline batch runner
-├── pipeline.py       # Main CLI pipeline coordinator
-├── graph.py          # Dependency graphing utilities
-├── .gitignore        # Local python gitignore
-└── README.md         # Framework implementation explainer
-```
+Here is a quick guide to what each file in this folder does:
+
+* **`core.py`**: The main atomizer loop. Walks the proof AST using DFS, manages active goals in a LIFO queue, and syncs states with the Pantograph server.
+* **`rules.py`**: Maps Lean's internal term constructors (like `And.intro` or `Nat.recAux`) into interactive tactics. Handles binders, negations, and contradiction solvers.
+* **`preprocessing.py`**: Interacts with Pantograph to unfold equations, expand simp auxiliaries, and output a pre-elaborated JSON representation of the proof term.
+* **`data_extraction.py`**: Scans the Lean environment to extract a catalog of all theorem constants, their types, values, and dependencies.
+* **`pipeline.py`**: The CLI entry point that ties everything together. Runs the extraction, preprocessing, and atomization steps in sequence.
+* **`batch.py`**: Runs the atomizer over a batch of theorems in parallel, handling worker limits and timeouts.
+* **`graph.py`**: Help organize goals by dependency so we solve successors before predecessors.
+* **`.gitignore`**: Ignores caches, compiled python objects, and run output files.
+* **`__init__.py`**: Exposes everything cleanly as a unified Python package namespace.
 
 ---
 
