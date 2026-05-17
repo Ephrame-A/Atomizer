@@ -33,6 +33,9 @@ We pre-process proof terms to clean up internal simplifier proofs (`of_eq_true`,
 
 ## ⚙️ Quick Setup
 
+> [!IMPORTANT]
+> **Crucial Dependency Note:** You **must** use the custom fork of `PyPantograph` (clone it from [https://github.com/Ephrame-A/PyPantograph](https://github.com/Ephrame-A/PyPantograph)). It has a custom Lean extension that preprocesses theorem and extracts de Bruijn indices (`bvarIdx?`) from bound variables. The Python atomizer relies on this metadata to map variables correctly—if you use the standard upstream `PyPantograph`, the atomizer won't be able to resolve bound variables and will break!
+
 ### 1. Prerequisites
 You'll need:
 * **Lean 4** (via `elan`)
@@ -110,7 +113,3 @@ Here is a quick guide to what each file in this folder does:
 * **`__init__.py`**: Exposes everything cleanly as a unified Python package namespace.
 
 ---
-
-## ⚖️ License
-
-This project is open-source and available under the terms of the MIT License.
