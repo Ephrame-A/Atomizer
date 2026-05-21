@@ -1,4 +1,5 @@
 import logging
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
@@ -18,6 +19,15 @@ log = logging.getLogger(__name__)
 
 MAX_STEPS = 3000
 MAX_DEFER_COUNT = 5
+
+
+def clean_universes(type_str: str) -> str:
+    """Replace universe variables (u, v, w, etc.) with wildcards _ for elaboration."""
+    if not type_str:
+        return type_str
+    # Replace universe variables (u, v, w followed by optional _digits or dagger) with _
+    pattern = r'\b[uvw](?:_\d+|✝)?\b'
+    return re.sub(pattern, '_', type_str)
 
 
 @dataclass
@@ -64,10 +74,17 @@ def ast_contains_skip_head(ast_node: dict) -> bool:
     """
     if not ast_node:
         return False
+    # Extract node if wrapped in isExplicit
+    if isinstance(ast_node, dict) and "node" in ast_node:
+        ast_node = ast_node["node"]
+
+    if not isinstance(ast_node, dict):
+        return False
+
     info = ast_node.get("info", {})
     head = info.get("headConst") or info.get("headConst?") or ""
 
-    if head in SKIP_HEADS:
+    if head in SKIP_HEADS or "brecOn" in head or "binductionOn" in head:
         return True
 
     for child in ast_node.get("children", []):
@@ -127,7 +144,8 @@ async def atomize_theorem(
         return result
 
     try:
-        initial_state = await server.goal_start_async(type_pp)
+        type_pp_cleaned = clean_universes(type_pp)
+        initial_state = await server.goal_start_async(type_pp_cleaned)
     except Exception as e:
         result.error = f"Cannot create goal state: {e}"
         return result
@@ -158,6 +176,8 @@ async def atomize_theorem(
     while pending and steps < max_steps:
         steps += 1
         pg = pending.popleft()
+        if isinstance(pg.ast_node, dict) and "node" in pg.ast_node:
+            pg.ast_node = pg.ast_node["node"]
 
         current_cross = len(pending) + 1
         max_cross = max(max_cross, current_cross)
@@ -304,10 +324,29 @@ async def atomize_theorem(
                     return val
             return 50
         new_goals = sorted(new_goals, key=get_inductive_key)
-
-        # Heuristic for implicit arguments:
         n_goals = len(new_goals)
-        n_children = len(children)
+
+        # Filter children by isProp if available and sufficient
+        prop_children = [
+            c for c in children
+            if isinstance(c, dict) and c.get("isProp", False)
+        ]
+        
+        # Use prop_children if we have enough of them, otherwise fallback to all explicit children,
+        # and finally fallback to all children.
+        if len(prop_children) >= n_goals:
+            active_children = prop_children
+        else:
+            explicit_children = [
+                c for c in children
+                if isinstance(c, dict) and c.get("isExplicit", True)
+            ]
+            if len(explicit_children) >= n_goals:
+                active_children = explicit_children
+            else:
+                active_children = children
+
+        n_active = len(active_children)
 
         # Check if the current application is a recursor/induction application
         is_recursor = False
@@ -316,15 +355,15 @@ async def atomize_theorem(
             if ".rec" in fun_head_str or ".recOn" in fun_head_str or "casesOn" in fun_head_str:
                 is_recursor = True
 
-        if is_recursor and n_children >= n_goals + 1:
+        if is_recursor and n_active >= n_goals + 1:
             # Recursor arguments have the cases right before the last argument (the induction variable)
-            start_idx = n_children - 1 - n_goals
-            child_asts = [children[start_idx + i] for i in range(n_goals)]
-        elif n_goals <= n_children:
-            offset = n_children - n_goals
-            child_asts = [children[offset + i] for i in range(n_goals)]
+            start_idx = n_active - 1 - n_goals
+            child_asts = [active_children[start_idx + i] for i in range(n_goals)]
+        elif n_goals <= n_active:
+            offset = n_active - n_goals
+            child_asts = [active_children[offset + i] for i in range(n_goals)]
         else:
-            child_asts = list(children) + [{}] * (n_goals - n_children)
+            child_asts = list(active_children) + [{}] * (n_goals - n_active)
 
         # Dynamic name-matched pairing to ensure case goals align with the correct proof term branches
         paired_asts = []
@@ -357,8 +396,24 @@ async def atomize_theorem(
             ))
         current_state = next_state
 
-    if not pending and not result.error:
+    # ── Determine final outcome ────────────────────────────────────────────
+    if result.error:
+        # Already recorded a specific failure reason — leave success=False.
+        pass
+    elif steps >= max_steps and not current_state.is_solved:
+        # Ran out of budget before closing all goals.
+        result.skipped = True
+        result.skip_reason = "max_steps_exceeded"
+    elif current_state.is_solved:
         result.success = True
+    else:
+        # Pending queue emptied but Lean still has open goals.
+        # This happens when a tactic advanced the AST without closing the goal.
+        remaining = len(current_state.goals)
+        result.error = (
+            f"Atomization incomplete: {remaining} goal(s) remain open after "
+            f"{steps} step(s). Last goal: {current_state.goals[0].target if current_state.goals else '?'}"
+        )
 
     result.trace = trace
     result.total_steps = steps

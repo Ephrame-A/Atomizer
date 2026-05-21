@@ -16,6 +16,7 @@ Usage:
 import asyncio
 import json
 import logging
+import re
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent / "PyPantograph"))
@@ -25,6 +26,15 @@ from pantograph.expr import GoalState
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
 log = logging.getLogger(__name__)
+
+
+def clean_universes(type_str: str) -> str:
+    """Replace universe variables (u, v, w, etc.) with wildcards _ for elaboration."""
+    if not type_str:
+        return type_str
+    # Replace universe variables (u, v, w followed by optional _digits or dagger) with _
+    pattern = r'\b[uvw](?:_\d+|✝)?\b'
+    return re.sub(pattern, '_', type_str)
 
 
 class ProofPreprocessor:
@@ -80,10 +90,16 @@ class ProofPreprocessor:
             else:
                 ast_dict = ast_raw  # already a dict
 
+            preprocessed_expr = result.get("expr", "")
+            if "⋯" in preprocessed_expr:
+                return {"name": name, "success": False, "error": "Invalid proof term: contains ellipsis ⋯"}
+            if "sorryAx" in preprocessed_expr or "sorry" in preprocessed_expr:
+                return {"name": name, "success": False, "error": "Invalid proof term: contains sorry"}
+
             return {
                 "name": name,
                 "success": True,
-                "preprocessed_expr": result["expr"],
+                "preprocessed_expr": preprocessed_expr,
                 "type": result["type"],
                 "ast": ast_dict,
             }
@@ -119,7 +135,8 @@ class ProofPreprocessor:
 
         # Step 2: Create a goal state from the theorem type
         try:
-            goal_state = await self.server.goal_start_async(prep["type"])
+            cleaned_type = clean_universes(prep["type"])
+            goal_state = await self.server.goal_start_async(cleaned_type)
         except Exception as e:
             return {
                 "name": name,
@@ -198,16 +215,25 @@ async def run_preprocessing(
         limit: Process only first N theorems (for testing)
         local_lean_file: Optional local .lean file to elaborate in-memory first
     """
+    from .data_extraction import is_auto_generated_or_private, is_prop_type
+    
     log.info("Loading theorems...")
     theorems = []
     with open(raw_theorems_path, encoding="utf-8") as f:
         for i, line in enumerate(f):
-            if limit and i >= limit:
+            if limit and len(theorems) >= limit:
                 break
-            theorems.append(json.loads(line))
+            rec = json.loads(line)
+            name = rec.get("name", "")
+            type_pp = rec.get("type") or rec.get("type_pp", "")
+            if is_auto_generated_or_private(name):
+                continue
+            if not is_prop_type(type_pp):
+                continue
+            theorems.append(rec)
 
     # Choose base import: fast preloaded Mathlib.Data.Nat.Basic for local file, or Mathlib for general Mathlib4
-    lean_import = "Mathlib.Data.Nat.Basic" if local_lean_file else "Mathlib"
+    lean_import = "Mathlib"
     log.info(f"Loaded {len(theorems)} theorems. Starting Pantograph server (import: {lean_import})...")
 
     server = None
@@ -216,6 +242,7 @@ async def run_preprocessing(
             imports=[lean_import],
             project_path=mathlib_path,
             timeout=300,
+            core_options=["pp.proofs=true", "pp.maxSteps=100000"],
         )
 
         if local_lean_file:

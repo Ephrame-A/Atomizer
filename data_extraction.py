@@ -26,18 +26,95 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
 log = logging.getLogger(__name__)
 
 
-def _derive_import_from_prefix(module_prefix: str) -> str:
+
+# Propositional operators that appear in theorem statements.
+# Definitions/instances do not contain these between terms.
+_PROP_SYMBOLS = frozenset({
+    '=', '↔', '∧', '∨', '¬', '≤', '<', '≥', '>',
+    '∈', '∉', '⊆', '⊂', '⊇', '⊃', '∣', '≡', '≠', '≈', '~'
+})
+
+
+def is_auto_generated_or_private(name: str) -> bool:
+    """Return True if name is a private, compiler-internal, or auto-generated symbol."""
+    if name.startswith("_private."):
+        return True
+    # Escaped numeric namespace components like «0» appear in atomizer output
+    # but the raw name contains a bare digit component (e.g., '.0.')
+    import re
+    if re.search(r'(?<![\w])\d+(?![\w])', name.replace('«', '').replace('»', '')):
+        # A component that is purely numeric → auto-generated
+        for part in name.split('.'):
+            stripped = part.strip('«»')
+            if stripped.isdigit():
+                return True
+    patterns = [
+        ".match_", "._f", "._sunfold", "._proof_",
+        "._simp_", "._eq_", ".loop", ".go",
+        ".splitter",          # auto-generated splitter helpers
+        ".impl",              # implementation helpers
+        "_unsafe_rec",       # unsafe recursion helpers
+        "_mut_rec",          # mutual recursion helpers
+    ]
+    for s in patterns:
+        if s in name:
+            return True
+    return False
+
+
+def is_theorem_type(type_pp: str) -> bool:
+    """
+    Return True if type_pp is a theorem statement (a Prop).
+
+    A theorem's pretty-printed type contains propositional content:
+        '∀ (n m : ℕ), n + m = m + n'   ← contains '='
+        '∀ (l : List α), l.length ≥ 0'  ← contains '≥'
+        'P ↔ Q'                          ← contains '↔'
+
+    A predicate/relation DEFINITION has a type like:
+        'List α → Prop'                  ← NO propositional operators
+        '{α} → [Preorder α] → α → α → Prop'
+
+    These look similar but are fundamentally different: the definition type
+    ends in Prop but contains no propositional content between terms.
+    Checking for propositional operator symbols is the correct discriminator.
+    """
+    if not type_pp:
+        return False
+    t = type_pp.strip()
+    if t in ("Prop", "True", "False"):
+        return True
+    return any(sym in t for sym in _PROP_SYMBOLS)
+
+
+# Keep old name as alias for backward-compatibility with batch.py / preprocessing.py
+is_prop_type = is_theorem_type
+
+
+
+def _derive_import_from_prefix(module_prefix: str, mathlib_path: str) -> str:
     """
     Derive the minimal Lean import needed for a given module prefix.
 
     Instead of always importing all of Mathlib (which loads ~100k constants
     and can require 8-16 GB of RAM), we import only the subtree we need.
 
-    Examples:
-        "Mathlib"             -> "Mathlib"  (full import, very heavy)
-        "Mathlib.Algebra"     -> "Mathlib.Algebra"
-        "Mathlib.Data.Nat"    -> "Mathlib.Data.Nat"
+    If the prefix is a folder, we cannot import it directly, so we fall back
+    to importing the root "Mathlib".
     """
+    parts = module_prefix.split(".")
+    rel_path = Path(*parts)
+    lean_file = Path(mathlib_path) / rel_path.with_suffix(".lean")
+    
+    if lean_file.exists():
+        return module_prefix
+    
+    # If the file does not exist, check if a directory exists
+    lean_dir = Path(mathlib_path) / rel_path
+    if lean_dir.is_dir():
+        if module_prefix.startswith("Mathlib"):
+            return "Mathlib"
+            
     return module_prefix
 
 
@@ -107,13 +184,8 @@ async def extract_all_theorems(
     # ── Validate prefix ──────────────────────────────────────────────
     _validate_module_prefix(module_prefix, mathlib_path)
 
-    # ── Derive minimal import ────────────────────────────────────────
-    if module_prefix.endswith(".lean"):
-        # For a local file, we start with a preloaded base environment
-        # so all standard notations and tactics are already active.
-        lean_import = "Mathlib.Data.Nat.Basic"
-    else:
-        lean_import = _derive_import_from_prefix(module_prefix)
+    # ── Always use full Mathlib import ───────────────────────────────
+    lean_import = "Mathlib"
 
     log.info(f"Starting Pantograph server (import: {lean_import}, timeout: {timeout}s)...")
     log.info("  This may take several minutes if loading a large Mathlib subtree.")
@@ -128,6 +200,7 @@ async def extract_all_theorems(
             project_path=mathlib_path,     # Path to the Mathlib4 project root
             timeout=timeout,               # Allow longer operations on Mathlib (Windows can be slow)
             options={"pp.all": False},     # Pretty-print in normal mode, not verbose
+            core_options=["pp.proofs=true", "pp.maxSteps=100000"],
         )
 
         log.info("Server ready. Fetching theorem catalog...")
@@ -159,6 +232,8 @@ async def extract_all_theorems(
             all_names: list[str] = await server.env_catalog_async(
                 module_prefix=module_prefix
             )
+            # Strip the 1-character type prefix (e.g. 't', 'd', 'a') added by env_catalog
+            all_names = [n[1:] for n in all_names]
             log.info(f"Found {len(all_names)} constants in {module_prefix}.")
 
         # We write incrementally so a crash doesn't lose everything.
@@ -172,6 +247,10 @@ async def extract_all_theorems(
         buffer = []
 
         for i, name in enumerate(all_names):
+            if is_auto_generated_or_private(name):
+                n_skipped += 1
+                continue
+
             if i % 1000 == 0:
                 log.info(f"Processing {i}/{len(all_names)} | written={n_written} skipped={n_skipped}")
 
@@ -204,11 +283,17 @@ async def extract_all_theorems(
 
             value_info = info.get("value")
             type_info = info.get("type")
+            type_pp = type_info["pp"] if type_info else None
 
             if value_info is None:
                 # Axioms and opaque constants have no value (proof body).
                 # We can't atomize them so we skip.
                 log.info(f"Skipping {name} because value_info is None. Full info: {info}")
+                n_skipped += 1
+                continue
+
+            # Only keep records where type is Prop or maps to Prop
+            if not is_prop_type(type_pp):
                 n_skipped += 1
                 continue
 

@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 from pantograph.server import Server
 from .core import atomize_theorem
+from .data_extraction import is_auto_generated_or_private, is_prop_type
 
 log = logging.getLogger(__name__)
 
@@ -16,12 +17,13 @@ async def atomize_batch(
     """
     Atomize a batch of theorems and save their traces.
     """
-    lean_import = "Mathlib.Data.Nat.Basic" if local_lean_file else "Mathlib"
+    lean_import = "Mathlib"
     log.info(f"Starting Pantograph server (import: {lean_import})...")
     server = await Server.create(
         imports=[lean_import],
         project_path=mathlib_path,
         timeout=300,
+        core_options=["pp.proofs=true", "pp.maxSteps=100000"],
     )
     log.info("Server ready.")
 
@@ -45,6 +47,12 @@ async def atomize_batch(
         for line in f:
             rec = json.loads(line)
             if rec.get("success", True):  # Skip preprocessing failures
+                name = rec.get("name", "")
+                type_pp = rec.get("type") or rec.get("type_pp", "")
+                if is_auto_generated_or_private(name):
+                    continue
+                if not is_prop_type(type_pp):
+                    continue
                 theorems.append(rec)
 
     if limit:
